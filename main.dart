@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
@@ -17,6 +18,7 @@ Future<void> main() async {
   try {
     await Firebase.initializeApp(options: AdminFirebaseOptions.web);
     await AdminAuthService.instance.configureSessionPersistence();
+    if (kDebugMode) await AdminAuthService.instance.seedDefaultAdmin();
   } catch (error) {
     startupError = error;
   }
@@ -63,7 +65,7 @@ class LoginPage extends StatefulWidget {
 }
 
 class _LoginPageState extends State<LoginPage> {
-  final username = TextEditingController();
+  final email = TextEditingController();
   final password = TextEditingController();
   bool busy = false;
   String? error;
@@ -71,13 +73,13 @@ class _LoginPageState extends State<LoginPage> {
   @override
   void initState() {
     super.initState();
-    username.clear();
+    email.clear();
     password.clear();
   }
 
   @override
   void dispose() {
-    username.dispose();
+    email.dispose();
     password.dispose();
     super.dispose();
   }
@@ -89,7 +91,7 @@ class _LoginPageState extends State<LoginPage> {
       error = null;
     });
     try {
-      await AdminAuthService.instance.signIn(username.text, password.text);
+      await AdminAuthService.instance.signIn(email.text, password.text);
     } catch (value) {
       if (mounted) setState(() => error = value.toString());
     } finally {
@@ -120,11 +122,12 @@ class _LoginPageState extends State<LoginPage> {
               const Text('Sign in to monitor your crop health platform.'),
               const SizedBox(height: 32),
               TextField(
-                controller: username,
-                autofillHints: const [AutofillHints.newUsername],
+                controller: email,
+                keyboardType: TextInputType.emailAddress,
+                autofillHints: const [AutofillHints.email],
                 decoration: const InputDecoration(
-                  labelText: 'Username',
-                  prefixIcon: Icon(Icons.person_outline),
+                  labelText: 'Email',
+                  prefixIcon: Icon(Icons.email_outlined),
                   border: OutlineInputBorder(),
                 ),
               ),
@@ -670,7 +673,7 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  final username = TextEditingController();
+  final email = TextEditingController();
   final password = TextEditingController();
   bool busy = false;
   @override
@@ -682,7 +685,10 @@ class _SettingsPageState extends State<SettingsPage> {
         .get()
         .then((doc) {
           if (mounted) {
-            username.text = doc.data()?['username'] as String? ?? 'admin';
+            email.text =
+                doc.data()?['email'] as String? ??
+                AdminAuthService.instance.currentUser?.email ??
+                '';
           }
         });
   }
@@ -697,13 +703,15 @@ class _SettingsPageState extends State<SettingsPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Update the username and password used to access this console.',
+              'Update the email and password used to access this console.',
             ),
             const SizedBox(height: 24),
             TextField(
-              controller: username,
+              controller: email,
+              keyboardType: TextInputType.emailAddress,
+              autofillHints: const [AutofillHints.email],
               decoration: const InputDecoration(
-                labelText: 'Username',
+                labelText: 'Email',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -732,7 +740,7 @@ class _SettingsPageState extends State<SettingsPage> {
     setState(() => busy = true);
     try {
       await AdminAuthService.instance.updateCredentials(
-        username: username.text,
+        email: email.text,
         password: password.text,
       );
       password.clear();

@@ -21,54 +21,58 @@ class AdminAuthService {
     if (kIsWeb) await _auth.setPersistence(Persistence.SESSION);
   }
 
-  String _emailForUsername(String username) =>
-      '${username.trim().toLowerCase()}@corn-disease-app.local';
-
-  Future<AdminProfile> signIn(String username, String password) async {
-    _pendingSignOutMessage = null;
-    final normalized = username.trim().toLowerCase();
-    if (normalized.isEmpty || password.isEmpty) {
-      throw const FormatException('Enter both username and password.');
+  Future<void> seedDefaultAdmin() async {
+    const email = 'admin@gmail.com';
+    const password = 'admin123';
+    UserCredential credential;
+    try {
+      credential = await _auth.createUserWithEmailAndPassword(
+        email: email,
+        password: password,
+      );
+    } on FirebaseAuthException catch (error) {
+      if (error.code != 'email-already-in-use') rethrow;
+      credential = await _auth.signInWithEmailAndPassword(
+        email: email,
+        password: password,
+      );
     }
 
-    if (normalized == 'admin' && password == 'admin123') {
-      try {
-        return await _bootstrapDefaultAdmin();
-      } on FirebaseAuthException catch (error) {
-        if (error.code != 'email-already-in-use') {
-          throw AuthException(_messageFor(error));
-        }
-      }
+    final user = credential.user!;
+    final adminRef = _firestore.collection('admin_users').doc(user.uid);
+    final existing = await adminRef.get();
+    final data = existing.data();
+    if (!existing.exists ||
+        data?['username'] != 'admin' ||
+        data?['email'] != email ||
+        data?['role'] != 'admin' ||
+        data?['createdAt'] == null) {
+      await adminRef.set({
+        'username': 'admin',
+        'email': email,
+        'role': 'admin',
+        'createdAt': data?['createdAt'] ?? FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    }
+  }
+
+  Future<AdminProfile> signIn(String email, String password) async {
+    _pendingSignOutMessage = null;
+    final normalizedEmail = email.trim().toLowerCase();
+    if (normalizedEmail.isEmpty || password.isEmpty) {
+      throw const FormatException('Enter both email and password.');
     }
 
     try {
       final credential = await _auth.signInWithEmailAndPassword(
-        email: _emailForUsername(normalized),
+        email: normalizedEmail,
         password: password,
       );
-      return _requireAdmin(credential.user!);
+      return await _requireAdmin(credential.user!);
     } on FirebaseAuthException catch (error) {
       throw AuthException(_messageFor(error));
     }
-  }
-
-  Future<AdminProfile> _bootstrapDefaultAdmin() async {
-    final credential = await _auth.createUserWithEmailAndPassword(
-      email: _emailForUsername('admin'),
-      password: 'admin123',
-    );
-    final user = credential.user!;
-    await _firestore.collection('admin_users').doc(user.uid).set({
-      'username': 'admin',
-      'email': user.email,
-      'role': 'admin',
-      'createdAt': FieldValue.serverTimestamp(),
-    });
-    return AdminProfile(
-      uid: user.uid,
-      username: 'admin',
-      email: user.email ?? '',
-    );
   }
 
   Future<AdminProfile> _requireAdmin(User user) async {
@@ -83,14 +87,12 @@ class AdminAuthService {
   }
 
   Future<void> updateCredentials({
-    required String username,
+    required String email,
     required String password,
   }) async {
-    final normalized = username.trim().toLowerCase();
-    if (!RegExp(r'^[a-z0-9._-]{3,32}$').hasMatch(normalized)) {
-      throw const FormatException(
-        'Username must be 3-32 letters, numbers, dots, underscores, or hyphens.',
-      );
+    final normalizedEmail = email.trim().toLowerCase();
+    if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(normalizedEmail)) {
+      throw const FormatException('Enter a valid email address.');
     }
     if (password.length < 8) {
       throw const FormatException('Password must be at least 8 characters.');
@@ -98,12 +100,12 @@ class AdminAuthService {
     final user = _auth.currentUser;
     if (user == null) throw const AuthException('Your session has expired.');
     final profile = await _requireAdmin(user);
-    final newEmail = _emailForUsername(normalized);
-    if (user.email != newEmail) await user.verifyBeforeUpdateEmail(newEmail);
+    if (user.email != normalizedEmail) {
+      await user.verifyBeforeUpdateEmail(normalizedEmail);
+    }
     await user.updatePassword(password);
     await _firestore.collection('admin_users').doc(profile.uid).update({
-      'username': normalized,
-      'email': newEmail,
+      'email': normalizedEmail,
       'updatedAt': FieldValue.serverTimestamp(),
     });
   }
