@@ -132,7 +132,10 @@ class DetectionRecord {
     required this.uid,
     required this.diseaseName,
     required this.confidence,
+    this.secondaryDiseaseName,
+    this.secondaryConfidence,
     required this.imageUrl,
+    required this.imageBase64,
     required this.storagePath,
     required this.localImagePath,
     required this.username,
@@ -145,7 +148,10 @@ class DetectionRecord {
   final String uid;
   final String diseaseName;
   final double confidence;
+  final String? secondaryDiseaseName;
+  final double? secondaryConfidence;
   final String imageUrl;
+  final String imageBase64;
   final String storagePath;
   final String localImagePath;
   final String username;
@@ -174,7 +180,10 @@ class DetectionRecord {
       ),
       diseaseName: readString(data, 'diseaseName', 'Unknown'),
       confidence: readDouble(data, 'confidence'),
+      secondaryDiseaseName: _readSecondaryDiseaseName(data),
+      secondaryConfidence: _readSecondaryConfidence(data),
       imageUrl: readString(data, 'imageUrl'),
+      imageBase64: readString(data, 'imageBase64'),
       storagePath: readString(data, 'storagePath'),
       localImagePath: '',
       username: readString(data, 'username'),
@@ -206,7 +215,10 @@ class DetectionRecord {
       ),
       diseaseName: readString(data, 'diseaseName', 'Unknown'),
       confidence: readDouble(data, 'confidence'),
+      secondaryDiseaseName: _readSecondaryDiseaseName(data),
+      secondaryConfidence: _readSecondaryConfidence(data),
       imageUrl: readString(data, 'imageUrl'),
+      imageBase64: readString(data, 'imageBase64'),
       storagePath: readString(data, 'storagePath'),
       localImagePath: readString(data, 'localImagePath'),
       username: readString(data, 'username'),
@@ -251,7 +263,10 @@ class DetectionRecord {
       confidence: readDouble(data, 'confidenceScore') != 0
           ? readDouble(data, 'confidenceScore')
           : readDouble(data, 'confidence'),
+      secondaryDiseaseName: _readSecondaryDiseaseName(data),
+      secondaryConfidence: _readSecondaryConfidence(data),
       imageUrl: readString(data, 'imageUrl', readString(data, 'downloadUrl')),
+      imageBase64: readString(data, 'imageBase64'),
       storagePath: readString(
         data,
         'storagePath',
@@ -286,6 +301,7 @@ class DetectionRecord {
       'confidence',
       'confidencescore',
       'imageurl',
+      'imagebase64',
       'imagepath',
       'downloadurl',
       'storagepath',
@@ -304,5 +320,24 @@ class DetectionRecord {
             entry.value != null)
           entry.key: normalizeFirestoreValue(entry.value),
     });
+  }
+
+  static String? _readSecondaryDiseaseName(Map<String, dynamic> data) {
+    final value = readString(
+      data,
+      'secondaryDiseaseName',
+      readString(data, 'secondaryDiagnosis'),
+    );
+    return value.isEmpty ? null : value;
+  }
+
+  static double? _readSecondaryConfidence(Map<String, dynamic> data) {
+    final value = data['secondaryConfidence'];
+    if (value is num && value.isFinite) return value.toDouble();
+    if (value is String) {
+      final parsed = double.tryParse(value);
+      if (parsed != null && parsed.isFinite) return parsed;
+    }
+    return null;
   }
 }

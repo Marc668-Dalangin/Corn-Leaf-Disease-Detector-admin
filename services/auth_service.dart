@@ -11,9 +11,10 @@ class AdminAuthService {
 
   final _auth = FirebaseAuth.instance;
   final _firestore = FirebaseFirestore.instance;
+  late final Stream<User?> _authStateChanges = _auth.authStateChanges();
   String? _pendingSignOutMessage;
 
-  Stream<User?> get authStateChanges => _auth.authStateChanges();
+  Stream<User?> get authStateChanges => _authStateChanges;
   User? get currentUser => _auth.currentUser;
   String? get pendingSignOutMessage => _pendingSignOutMessage;
 

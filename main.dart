@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -14,6 +16,15 @@ import 'services/auth_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  ErrorWidget.builder = (details) {
+    debugPrint(
+      'Widget build failed: ${details.exceptionAsString()}\n${details.stack}',
+    );
+    return const Material(
+      color: Colors.white,
+      child: Center(child: Text('This section could not be displayed.')),
+    );
+  };
   Object? startupError;
   try {
     await Firebase.initializeApp(options: AdminFirebaseOptions.web);
@@ -49,11 +60,24 @@ class AuthGate extends StatelessWidget {
   @override
   Widget build(BuildContext context) => StreamBuilder<User?>(
     stream: AdminAuthService.instance.authStateChanges,
-    builder: (context, snapshot) => snapshot.data == null
-        ? LoginPage(
-            securityMessage: AdminAuthService.instance.pendingSignOutMessage,
-          )
-        : const AdminShell(),
+    initialData: AdminAuthService.instance.currentUser,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) {
+        debugPrint('Auth state stream failed: ${snapshot.error}');
+        if (AdminAuthService.instance.currentUser != null) {
+          return const AdminShell();
+        }
+        return _StartupError(snapshot.error!);
+      }
+      if (snapshot.data != null) return const AdminShell();
+      if (snapshot.connectionState == ConnectionState.waiting &&
+          !snapshot.hasData) {
+        return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      }
+      return LoginPage(
+        securityMessage: AdminAuthService.instance.pendingSignOutMessage,
+      );
+    },
   );
 }
 
@@ -211,9 +235,9 @@ class AdminShell extends StatefulWidget {
 }
 
 class _AdminShellState extends State<AdminShell> {
-  static const _inactivityTimeout = Duration(minutes: 15);
+  static const _sessionTimeout = Duration(minutes: 15);
   int index = 0;
-  Timer? _inactivityTimer;
+  Timer? _sessionTimer;
   final titles = const [
     'Overview',
     'Users',
@@ -224,25 +248,18 @@ class _AdminShellState extends State<AdminShell> {
   @override
   void initState() {
     super.initState();
-    _resetInactivityTimer();
-  }
-
-  @override
-  void dispose() {
-    _inactivityTimer?.cancel();
-    super.dispose();
-  }
-
-  void _resetInactivityTimer() {
-    _inactivityTimer?.cancel();
-    _inactivityTimer = Timer(_inactivityTimeout, () {
+    _sessionTimer = Timer(_sessionTimeout, () {
       AdminAuthService.instance.signOut(
-        loginMessage: 'You were signed out after 15 minutes of inactivity.',
+        loginMessage: 'Your session has expired. Please log in again.',
       );
     });
   }
 
-  void _recordActivity() => _resetInactivityTimer();
+  @override
+  void dispose() {
+    _sessionTimer?.cancel();
+    super.dispose();
+  }
 
   Widget page() => switch (index) {
     0 => const DashboardPage(),
@@ -261,39 +278,26 @@ class _AdminShellState extends State<AdminShell> {
         if (compact) Navigator.pop(context);
       },
     );
-    return Focus(
-      autofocus: true,
-      onKeyEvent: (node, event) {
-        _recordActivity();
-        return KeyEventResult.ignored;
-      },
-      child: Listener(
-        onPointerDown: (_) => _recordActivity(),
-        onPointerMove: (_) => _recordActivity(),
-        onPointerHover: (_) => _recordActivity(),
-        onPointerSignal: (_) => _recordActivity(),
-        child: Scaffold(
-          appBar: AppBar(
-            title: Text(
-              titles[index],
-              style: const TextStyle(fontWeight: FontWeight.bold),
-            ),
-            actions: [
-              IconButton(
-                tooltip: 'Sign out',
-                onPressed: AdminAuthService.instance.signOut,
-                icon: const Icon(Icons.logout),
-              ),
-            ],
-          ),
-          drawer: compact ? Drawer(child: navigation) : null,
-          body: Row(
-            children: [
-              if (!compact) SizedBox(width: 250, child: navigation),
-              Expanded(child: page()),
-            ],
-          ),
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          titles[index],
+          style: const TextStyle(fontWeight: FontWeight.bold),
         ),
+        actions: [
+          IconButton(
+            tooltip: 'Sign out',
+            onPressed: AdminAuthService.instance.signOut,
+            icon: const Icon(Icons.logout),
+          ),
+        ],
+      ),
+      drawer: compact ? Drawer(child: navigation) : null,
+      body: Row(
+        children: [
+          if (!compact) SizedBox(width: 250, child: navigation),
+          Expanded(child: page()),
+        ],
       ),
     );
   }
@@ -374,13 +378,19 @@ class DashboardPage extends StatelessWidget {
     stream: AdminDataService.instance.watchDetections(),
     initialData: AdminDataService.instance.latestDetections,
     builder: (context, detectionSnap) {
-      if (detectionSnap.hasError) {
+      final records =
+          detectionSnap.data ?? AdminDataService.instance.latestDetections;
+      if (detectionSnap.hasError && records.isEmpty) {
+        debugPrint('Dashboard detections failed: ${detectionSnap.error}');
         return _FirebaseError(detectionSnap.error!);
       }
-      if (!detectionSnap.hasData) {
+      if (detectionSnap.connectionState == ConnectionState.waiting &&
+          records.isEmpty) {
         return const Center(child: CircularProgressIndicator());
       }
-      final records = detectionSnap.data!;
+      if (detectionSnap.hasError) {
+        debugPrint('Using cached dashboard detections: ${detectionSnap.error}');
+      }
       final healthy = records
           .where((r) => r.diseaseName.toLowerCase().contains('healthy'))
           .length;
@@ -391,6 +401,24 @@ class DashboardPage extends StatelessWidget {
       for (final record in records) {
         counts[record.diseaseName] = (counts[record.diseaseName] ?? 0) + 1;
       }
+      final today = DateUtils.dateOnly(DateTime.now());
+      final lastSevenDays = List.generate(
+        7,
+        (index) => today.subtract(Duration(days: 6 - index)),
+      );
+      final detectionsByDay = {for (final day in lastSevenDays) day: 0};
+      for (final record in records) {
+        final createdAt = record.createdAt;
+        if (createdAt == null) continue;
+        final day = DateUtils.dateOnly(createdAt);
+        if (detectionsByDay.containsKey(day)) {
+          detectionsByDay[day] = detectionsByDay[day]! + 1;
+        }
+      }
+      final dailyCounts = [
+        for (final day in lastSevenDays)
+          _DailyDetectionCount(day, detectionsByDay[day]!),
+      ];
       return _Scroll(
         child: SelectionArea(
           child: Column(
@@ -414,6 +442,8 @@ class DashboardPage extends StatelessWidget {
                   ),
                 ],
               ),
+              const SizedBox(height: 20),
+              _AnalyticsChart(dailyCounts),
               const SizedBox(height: 20),
               Wrap(
                 spacing: 16,
@@ -466,6 +496,525 @@ class DashboardPage extends StatelessWidget {
   );
 }
 
+class _DailyDetectionCount {
+  const _DailyDetectionCount(this.day, this.count);
+
+  final DateTime day;
+  final int count;
+}
+
+class _AnalyticsChart extends StatelessWidget {
+  const _AnalyticsChart(this.dailyCounts);
+
+  final List<_DailyDetectionCount> dailyCounts;
+
+  @override
+  Widget build(BuildContext context) {
+    final maxCount = dailyCounts.fold<int>(
+      0,
+      (maximum, item) => item.count > maximum ? item.count : maximum,
+    );
+    final total = dailyCounts.fold<int>(
+      0,
+      (totalCount, item) => totalCount + item.count,
+    );
+    final busiestDay = dailyCounts.reduce((a, b) => a.count >= b.count ? a : b);
+    final today = DateUtils.dateOnly(DateTime.now());
+    final scaleMaximum = maxCount == 0 ? 4 : ((maxCount + 3) ~/ 4) * 4;
+    final middleTick = (scaleMaximum / 2).ceil();
+    const forest = Color(0xFF176B4D);
+    const muted = Color(0xFF718079);
+
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE1E9E2)),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x0C173C2F),
+            blurRadius: 22,
+            offset: Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEAF4EC),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: const Icon(
+                  Icons.insights_rounded,
+                  color: forest,
+                  size: 25,
+                ),
+              ),
+              const SizedBox(width: 13),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Detection analytics',
+                      style: TextStyle(
+                        color: Color(0xFF123C2F),
+                        fontSize: 19,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    SizedBox(height: 3),
+                    Text(
+                      'A closer look at your crop health activity',
+                      style: TextStyle(color: muted, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF3F7F2),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: const Color(0xFFE5EDE5)),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.calendar_today_rounded, size: 13, color: forest),
+                    SizedBox(width: 7),
+                    Text(
+                      '7 DAYS',
+                      style: TextStyle(
+                        color: forest,
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: .7,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 22),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = constraints.maxWidth < 480;
+              final stats = [
+                _AnalyticsStat(
+                  label: 'DETECTIONS',
+                  value: '$total',
+                  icon: Icons.camera_alt_outlined,
+                  color: forest,
+                ),
+                _AnalyticsStat(
+                  label: 'DAILY AVERAGE',
+                  value: (total / 7).toStringAsFixed(1),
+                  icon: Icons.show_chart_rounded,
+                  color: const Color(0xFF3977A5),
+                ),
+                _AnalyticsStat(
+                  label: 'BUSIEST DAY',
+                  value: maxCount == 0
+                      ? '—'
+                      : DateFormat('EEE').format(busiestDay.day),
+                  icon: Icons.emoji_events_outlined,
+                  color: const Color(0xFFC17A26),
+                ),
+              ];
+              return Row(
+                children: [
+                  for (var index = 0; index < stats.length; index++) ...[
+                    if (index > 0) const SizedBox(width: 10),
+                    Expanded(child: _AnalyticsStatCard(stats[index], compact)),
+                  ],
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 24),
+          Row(
+            children: [
+              const Text(
+                'Detection volume',
+                style: TextStyle(
+                  color: Color(0xFF243C31),
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                width: 7,
+                height: 7,
+                decoration: const BoxDecoration(
+                  color: Color(0xFF4EAA70),
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 7),
+              const Text(
+                'Results per day',
+                style: TextStyle(color: muted, fontSize: 11),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 14, 12, 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFAFCFA),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFEDF1ED)),
+            ),
+            child: Column(
+              children: [
+                SizedBox(
+                  height: 150,
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 28,
+                        height: 119,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _AxisLabel('$scaleMaximum'),
+                            _AxisLabel('$middleTick'),
+                            const _AxisLabel('0'),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Column(
+                          children: [
+                            SizedBox(
+                              height: 119,
+                              child: Stack(
+                                children: [
+                                  const Positioned.fill(
+                                    child: CustomPaint(
+                                      painter: _AnalyticsGridPainter(),
+                                    ),
+                                  ),
+                                  Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      for (final item in dailyCounts)
+                                        Expanded(
+                                          child: _AnalyticsBar(
+                                            item: item,
+                                            scaleMaximum: scaleMaximum,
+                                            isToday: DateUtils.isSameDay(
+                                              item.day,
+                                              today,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Row(
+                              children: [
+                                for (final item in dailyCounts)
+                                  Expanded(
+                                    child: _AnalyticsDayLabel(
+                                      day: item.day,
+                                      isToday: DateUtils.isSameDay(
+                                        item.day,
+                                        today,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Padding(
+                  padding: EdgeInsets.only(left: 35, top: 9),
+                  child: Divider(height: 1, color: Color(0xFFE7ECE7)),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          const Row(
+            children: [
+              Icon(
+                Icons.info_outline_rounded,
+                size: 14,
+                color: Color(0xFF8A978E),
+              ),
+              SizedBox(width: 6),
+              Text(
+                'Counts are based on recorded detection dates.',
+                style: TextStyle(color: Color(0xFF8A978E), fontSize: 11),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AnalyticsStat {
+  const _AnalyticsStat({
+    required this.label,
+    required this.value,
+    required this.icon,
+    required this.color,
+  });
+
+  final String label;
+  final String value;
+  final IconData icon;
+  final Color color;
+}
+
+class _AnalyticsStatCard extends StatelessWidget {
+  const _AnalyticsStatCard(this.stat, this.compact);
+
+  final _AnalyticsStat stat;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    constraints: const BoxConstraints(minHeight: 76),
+    padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 13, vertical: 11),
+    decoration: BoxDecoration(
+      color: const Color(0xFFF6F9F6),
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: const Color(0xFFEBF0EB)),
+    ),
+    child: Row(
+      children: [
+        if (!compact) ...[
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: stat.color.withValues(alpha: .1),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(stat.icon, size: 17, color: stat.color),
+          ),
+          const SizedBox(width: 9),
+        ],
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(
+                stat.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Color(0xFF77847B),
+                  fontSize: 8,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: .45,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                stat.value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: stat.color,
+                  fontSize: compact ? 17 : 19,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _AxisLabel extends StatelessWidget {
+  const _AxisLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    text,
+    style: const TextStyle(
+      color: Color(0xFF9AA59D),
+      fontSize: 10,
+      fontWeight: FontWeight.w500,
+    ),
+  );
+}
+
+class _AnalyticsBar extends StatelessWidget {
+  const _AnalyticsBar({
+    required this.item,
+    required this.scaleMaximum,
+    required this.isToday,
+  });
+
+  final _DailyDetectionCount item;
+  final int scaleMaximum;
+  final bool isToday;
+
+  @override
+  Widget build(BuildContext context) {
+    const plotHeight = 119.0;
+    final barHeight = item.count == 0
+        ? 3.0
+        : (plotHeight * item.count / scaleMaximum).clamp(5.0, plotHeight);
+    final barWidth = MediaQuery.sizeOf(context).width < 520 ? 18.0 : 25.0;
+    final color = isToday ? const Color(0xFFE2A642) : const Color(0xFF3F9B63);
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.bottomCenter,
+      children: [
+        if (isToday)
+          Positioned(
+            top: 0,
+            bottom: 0,
+            child: Container(
+              width: 36,
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF5E3),
+                borderRadius: BorderRadius.circular(18),
+              ),
+            ),
+          ),
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 350),
+          curve: Curves.easeOutCubic,
+          width: barWidth,
+          height: barHeight,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: isToday
+                  ? const [Color(0xFFF2C76E), Color(0xFFD8902E)]
+                  : const [Color(0xFF70C184), Color(0xFF318454)],
+            ),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(8)),
+            boxShadow: [
+              BoxShadow(
+                color: color.withValues(alpha: .2),
+                blurRadius: 8,
+                offset: const Offset(0, 3),
+              ),
+            ],
+          ),
+        ),
+        Positioned(
+          bottom: barHeight + 5,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              color: isToday
+                  ? const Color(0xFFFFF0D5)
+                  : const Color(0xFFEAF4EC),
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: Text(
+              '${item.count}',
+              style: TextStyle(
+                color: isToday
+                    ? const Color(0xFF9A641D)
+                    : const Color(0xFF276443),
+                fontSize: 10,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _AnalyticsDayLabel extends StatelessWidget {
+  const _AnalyticsDayLabel({required this.day, required this.isToday});
+
+  final DateTime day;
+  final bool isToday;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    margin: const EdgeInsets.only(top: 5),
+    padding: const EdgeInsets.symmetric(vertical: 3),
+    decoration: isToday
+        ? BoxDecoration(
+            color: const Color(0xFFFFF5E3),
+            borderRadius: BorderRadius.circular(8),
+          )
+        : null,
+    child: Column(
+      children: [
+        Text(
+          DateFormat('E').format(day),
+          style: TextStyle(
+            color: isToday ? const Color(0xFF9A641D) : const Color(0xFF56645B),
+            fontSize: 10,
+            fontWeight: isToday ? FontWeight.bold : FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          DateFormat('M/d').format(day),
+          style: const TextStyle(color: Color(0xFF9AA59D), fontSize: 9),
+        ),
+      ],
+    ),
+  );
+}
+
+class _AnalyticsGridPainter extends CustomPainter {
+  const _AnalyticsGridPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = const Color(0xFFE9EFE9)
+      ..strokeWidth = 1;
+    for (var index = 0; index < 3; index++) {
+      final y = size.height * index / 2;
+      canvas.drawLine(
+        Offset.zero.translate(0, y),
+        Offset(size.width, y),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _AnalyticsGridPainter oldDelegate) => false;
+}
+
 class UsersPage extends StatefulWidget {
   const UsersPage({super.key});
   @override
@@ -480,12 +1029,20 @@ class _UsersPageState extends State<UsersPage> {
   @override
   Widget build(BuildContext context) => StreamBuilder<List<ManagedUser>>(
     stream: AdminDataService.instance.watchUsers(),
+    initialData: AdminDataService.instance.usersById.values.toList(),
     builder: (context, snap) {
-      if (snap.hasError) return _FirebaseError(snap.error!);
-      if (!snap.hasData) {
+      final availableUsers =
+          snap.data ?? AdminDataService.instance.usersById.values.toList();
+      if (snap.hasError && availableUsers.isEmpty) {
+        debugPrint('Users stream failed: ${snap.error}');
+        return _FirebaseError(snap.error!);
+      }
+      if (snap.connectionState == ConnectionState.waiting &&
+          availableUsers.isEmpty) {
         return const Center(child: CircularProgressIndicator());
       }
-      final users = snap.data!
+      if (snap.hasError) debugPrint('Using cached users: ${snap.error}');
+      final users = availableUsers
           .where((user) => !_deletedUserIds.contains(user.uid))
           .where(
             (u) => '${u.username} ${u.email}'.toLowerCase().contains(
@@ -626,12 +1183,20 @@ class _DetectionsPageState extends State<DetectionsPage> {
     stream: _detectionStream,
     initialData: AdminDataService.instance.latestDetections,
     builder: (context, detectionSnap) {
-      if (detectionSnap.hasError) return _FirebaseError(detectionSnap.error!);
+      final availableRecords =
+          detectionSnap.data ?? AdminDataService.instance.latestDetections;
+      if (detectionSnap.hasError && availableRecords.isEmpty) {
+        debugPrint('Detection records stream failed: ${detectionSnap.error}');
+        return _FirebaseError(detectionSnap.error!);
+      }
       if (detectionSnap.connectionState == ConnectionState.waiting &&
-          !detectionSnap.hasData) {
+          availableRecords.isEmpty) {
         return const Center(child: CircularProgressIndicator());
       }
-      final records = [...?detectionSnap.data]
+      if (detectionSnap.hasError) {
+        debugPrint('Using cached detection records: ${detectionSnap.error}');
+      }
+      final records = [...availableRecords]
         ..sort(
           (a, b) => (b.createdAt ?? DateTime(0)).compareTo(
             a.createdAt ?? DateTime(0),
@@ -640,20 +1205,8 @@ class _DetectionsPageState extends State<DetectionsPage> {
       return FutureBuilder<Map<String, ManagedUser>>(
         future: _usersFuture,
         builder: (context, userSnap) {
-          if (userSnap.hasError) return _FirebaseError(userSnap.error!);
-          if (userSnap.connectionState == ConnectionState.waiting &&
-              userSnap.data == null &&
-              AdminDataService.instance.usersById.isEmpty) {
-            return const Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CircularProgressIndicator(),
-                  SizedBox(height: 12),
-                  Text('Loading user details...'),
-                ],
-              ),
-            );
+          if (userSnap.hasError) {
+            debugPrint('Detection user lookup failed: ${userSnap.error}');
           }
           return _DetectionRecordsList(
             records: records,
@@ -751,9 +1304,8 @@ class _SettingsPageState extends State<SettingsPage> {
       }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(error.toString())));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.toString())));
       }
     } finally {
       if (mounted) setState(() => busy = false);
@@ -913,6 +1465,9 @@ class _DetectionList extends StatelessWidget {
     future: AdminDataService.instance.loadUsersById(),
     initialData: AdminDataService.instance.usersById,
     builder: (context, snapshot) {
+      if (snapshot.hasError) {
+        debugPrint('Recent detection user lookup failed: ${snapshot.error}');
+      }
       final usersById = {
         ...AdminDataService.instance.usersById,
         ...?snapshot.data,
@@ -955,9 +1510,19 @@ class _DetectionList extends StatelessWidget {
                   contentPadding: const EdgeInsets.only(left: 12),
                   leading: _DetectionThumb(item),
                   title: Text(item.diseaseName),
-                  subtitle: Text(
-                    '${(item.confidence * 100).toStringAsFixed(1)}% confidence · '
-                    '${item.createdAt == null ? 'Timestamp unavailable' : DateFormat('MMM d, yyyy, h:mm:ss a').format(item.createdAt!.toLocal())}',
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${(item.confidence * 100).toStringAsFixed(1)}% confidence · '
+                        '${item.createdAt == null ? 'Timestamp unavailable' : DateFormat('MMM d, yyyy, h:mm:ss a').format(item.createdAt!.toLocal())}',
+                      ),
+                      if (item.secondaryDiseaseName != null)
+                        Text(
+                          'Secondary: ${item.secondaryDiseaseName}'
+                          '${item.secondaryConfidence == null ? '' : ' · ${(item.secondaryConfidence! * 100).toStringAsFixed(1)}%'}',
+                        ),
+                    ],
                   ),
                   isThreeLine: true,
                 ),
@@ -1102,6 +1667,41 @@ class _DetectionResultRow extends StatefulWidget {
 class _DetectionResultRowState extends State<_DetectionResultRow> {
   bool _hovered = false;
 
+  Future<String> _resolveImageUrl() {
+    final imageUrl = widget.record.imageUrl.trim();
+    final parsedUrl = Uri.tryParse(imageUrl);
+    if (parsedUrl != null &&
+        (parsedUrl.scheme == 'http' || parsedUrl.scheme == 'https')) {
+      return Future.value(imageUrl);
+    }
+
+    final storagePath = widget.record.storagePath.trim();
+    final referencePath = storagePath.isNotEmpty ? storagePath : imageUrl;
+    if (referencePath.isEmpty) {
+      return Future.error(
+        StateError('No uploaded image is linked to this scan.'),
+      );
+    }
+
+    final storage = FirebaseStorage.instance;
+    final reference = referencePath.startsWith('gs://')
+        ? storage.refFromURL(referencePath)
+        : storage.ref(referencePath);
+    return reference.getDownloadURL();
+  }
+
+  void _showPhoto() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => _DetectionPhotoDialog(
+        record: widget.record,
+        imageUrl: widget.record.imageBase64.trim().isNotEmpty
+            ? null
+            : _resolveImageUrl(),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final detectedAt = widget.record.createdAt;
@@ -1131,15 +1731,31 @@ class _DetectionResultRowState extends State<_DetectionResultRow> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 680;
-        final disease = Text(
-          widget.record.diseaseName,
-          maxLines: compact ? 2 : 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            color: Color(0xFF26332C),
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
-          ),
+        final disease = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              widget.record.diseaseName,
+              maxLines: compact ? 2 : 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFF26332C),
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            if (widget.record.secondaryDiseaseName != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Secondary: ${widget.record.secondaryDiseaseName}'
+                '${widget.record.secondaryConfidence == null ? '' : ' · ${(widget.record.secondaryConfidence! * 100).toStringAsFixed(1)}%'}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Color(0xFF66736C), fontSize: 13),
+              ),
+            ],
+          ],
         );
         return MouseRegion(
           onEnter: (_) => setState(() => _hovered = true),
@@ -1169,7 +1785,15 @@ class _DetectionResultRowState extends State<_DetectionResultRow> {
                             spacing: 12,
                             runSpacing: 8,
                             crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [confidenceBadge, date],
+                            children: [
+                              confidenceBadge,
+                              date,
+                              OutlinedButton.icon(
+                                onPressed: _showPhoto,
+                                icon: const Icon(Icons.image_outlined),
+                                label: const Text('See photo/image'),
+                              ),
+                            ],
                           ),
                         ],
                       )
@@ -1180,6 +1804,12 @@ class _DetectionResultRowState extends State<_DetectionResultRow> {
                           confidenceBadge,
                           const SizedBox(width: 20),
                           SizedBox(width: 190, child: date),
+                          const SizedBox(width: 12),
+                          OutlinedButton.icon(
+                            onPressed: _showPhoto,
+                            icon: const Icon(Icons.image_outlined),
+                            label: const Text('See photo/image'),
+                          ),
                         ],
                       ),
               ),
@@ -1189,6 +1819,128 @@ class _DetectionResultRowState extends State<_DetectionResultRow> {
       },
     );
   }
+}
+
+class _DetectionPhotoDialog extends StatelessWidget {
+  const _DetectionPhotoDialog({required this.record, required this.imageUrl});
+
+  final DetectionRecord record;
+  final Future<String>? imageUrl;
+
+  String get _imageName {
+    final source = record.storagePath.trim().isNotEmpty
+        ? record.storagePath.trim()
+        : record.imageUrl.trim();
+    final path = Uri.tryParse(source)?.path ?? source.split('?').first;
+    return path.split('/').where((part) => part.isNotEmpty).lastOrNull ??
+        (record.imageBase64.isNotEmpty
+            ? 'Uploaded scan image'
+            : record.diseaseName);
+  }
+
+  Widget _imageContent() {
+    if (record.imageBase64.isNotEmpty) {
+      try {
+        return ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 460),
+          child: Image.memory(
+            base64Decode(record.imageBase64),
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => const SizedBox(
+              height: 120,
+              child: Center(child: Text('Unable to display this image.')),
+            ),
+          ),
+        );
+      } on FormatException catch (error) {
+        debugPrint('Stored detection image is not valid base64: $error');
+        return const SizedBox(
+          height: 120,
+          child: Center(child: Text('Unable to display this image.')),
+        );
+      }
+    }
+
+    final imageUrl = this.imageUrl;
+    if (imageUrl == null) {
+      return const SizedBox(
+        height: 120,
+        child: Center(child: Text('No image is saved for this scan.')),
+      );
+    }
+
+    return FutureBuilder<String>(
+      future: imageUrl,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const SizedBox(
+            height: 240,
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
+        if (snapshot.hasError || !snapshot.hasData) {
+          debugPrint('Unable to resolve detection image: ${snapshot.error}');
+          return const SizedBox(
+            height: 120,
+            child: Center(child: Text('Unable to load this image.')),
+          );
+        }
+        return ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 460),
+          child: Image.network(
+            snapshot.data!,
+            fit: BoxFit.contain,
+            errorBuilder: (_, error, _) {
+              debugPrint('Unable to display detection image: $error');
+              return const SizedBox(
+                height: 120,
+                child: Center(child: Text('Unable to load this image.')),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Scan photo'),
+    content: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 720, maxHeight: 620),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Image: $_imageName'),
+            const SizedBox(height: 6),
+            Text('Detection: ${record.diseaseName}'),
+            const SizedBox(height: 4),
+            Text(
+              'Confidence: ${(record.confidence * 100).toStringAsFixed(1)}%',
+            ),
+            if (record.secondaryDiseaseName != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Secondary diagnosis: ${record.secondaryDiseaseName}'
+                '${record.secondaryConfidence == null ? '' : ' (${(record.secondaryConfidence! * 100).toStringAsFixed(1)}% confidence)'}',
+              ),
+            ],
+            const SizedBox(height: 16),
+            _imageContent(),
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton.icon(
+        onPressed: () => Navigator.of(context).pop(),
+        icon: const Icon(Icons.close),
+        label: const Text('Exit'),
+      ),
+    ],
+  );
 }
 
 class _DetectionThumb extends StatelessWidget {
